@@ -21,6 +21,9 @@ app = Flask(__name__)
 
 # 16 MB
 app.config['MAX_CONTENT_LENGTH'] = 16 * 1024 * 1024
+# by default forms can't be submitted if they were opened over an hour ago, which is too short for writing an article
+# with no time limit they can be submitted for as long as the user's session lasts
+app.config['WTF_CSRF_TIME_LIMIT'] = None
 
 # create .env if it doesn't exist (used for user sessions)
 try:
@@ -48,6 +51,8 @@ def load_tags() -> Dict[str, str]:
 app.secret_key = dotenv_values('.env')['SECRET']
 login_manager = LoginManager()
 login_manager.init_app(app)
+
+ALLOWED_IMAGE_EXTENSIONS = ['jpg', 'jpeg', 'png', 'webp', 'avif']
 
 
 class NewUserForm(FlaskForm):
@@ -347,65 +352,56 @@ def directory():
 def edit(article_id: str = None):
 	if not current_user.is_authenticated:
 		abort(403)
-	form = ArticleForm()
+	if article_id is None:
+		# called /edit/ (new article)
+		article_id = str(randint(0, 2 ** 31))
+	elif not is_valid_article_id(article_id):
+		abort(404)
+
+	# None if this is a new article
+	old_article = load_article(article_id)
+	# populate form with the existing article (submitted values take priority over the existing ones)
+	form = ArticleForm(obj=old_article)
+	if old_article is not None and not form.is_submitted():
+		form.article_tags.data = old_article.tags
+
+	# these need to be set before the form is validated
+	image_allowed = FileAllowed(ALLOWED_IMAGE_EXTENSIONS,
+	                            'Please upload one of these file types: ' + ', '.join(ALLOWED_IMAGE_EXTENSIONS))
+	if old_article is None:
+		form.cover_image.validators = [FileRequired('Please upload a cover image.'), image_allowed]
+	else:
+		# keep the current image if a new one isn't uploaded
+		form.cover_image.validators = [image_allowed]
+
 	if form.validate_on_submit():
-		if article_id is None:
-			article_id = str(randint(0, 2 ** 31))
-		title = form.title.data
-		author = form.author.data
+		now = str(int(time.time()))
 		# only update creation date if we are creating a new article
 		# if editing an existing article keep date the same
-		if os.path.isfile(f'articles/{article_id}.json'):
-			art = load_article(article_id)
-			creation_date_epoch = art.creation_date_epoch
-		else:
-			creation_date_epoch = str(int(time.time()))
-
-		edit_date_epoch = '0'
-		body = str(form.body.data)
+		creation_date_epoch = now if old_article is None else old_article.creation_date_epoch
 
 		# handle cover image
 		cover_image = form.cover_image.data
 		if cover_image:
 			# this is a new article or we are editing the image in an existing article
 			_, file_extension = os.path.splitext(cover_image.filename)
-			unique_filename = article_id + file_extension
-			cover_image_name = os.path.join('static/article_img', unique_filename)
-			if os.path.exists(cover_image_name):
-				os.remove(cover_image_name)
-			cover_image.save(cover_image_name)  # save uploaded image
-			cover_image_name = '/' + cover_image_name
+			cover_image_path = os.path.join('static/article_img', article_id + file_extension.lower())
+			cover_image.save(cover_image_path)  # save uploaded image, overwrites old image if it has the same name
+			cover_image_name = '/' + cover_image_path
 		else:
 			# this is an existing article and the image is not being edited
 			# keep cover_image_name the same
-			temp = load_article(article_id)
-			cover_image_name = temp.cover_image_name
+			cover_image_name = old_article.cover_image_name
 
-		cover_image_alt_text = form.cover_image_alt_text.data
-		cover_image_source = form.cover_image_source.data
-		citation = form.citation.data
-		tags = form.article_tags.data
-		article = Article(title=title, author=author, article_id=article_id, creation_date_epoch=creation_date_epoch,
-		                  edit_date_epoch=edit_date_epoch, tags=tags, cover_image_name=cover_image_name,
-		                  cover_image_alt_text=cover_image_alt_text, cover_image_source=cover_image_source,
-		                  citation=citation, body=body)
+		article = Article(title=form.title.data, author=form.author.data, article_id=article_id,
+		                  creation_date_epoch=creation_date_epoch, edit_date_epoch=now, tags=form.article_tags.data,
+		                  cover_image_name=cover_image_name, cover_image_alt_text=form.cover_image_alt_text.data,
+		                  cover_image_source=form.cover_image_source.data, citation=form.citation.data,
+		                  body=form.body.data)
 		save_article(article)
 		return redirect(url_for('articles', article_id=article.article_id))
-	article = None
-	if article_id is None or not os.path.isfile(f'articles/{str(article_id)}.json'):
-		# article_id is None -> called /edit/ (new article)
-		# not os.path.isfile(f'articles/{article_id}.json') -> called /edit/<article_id> on nonexistent article_id
-		article_id = str(randint(0, 2 ** 31))
-		form.cover_image.validators = [FileRequired(),
-		                               FileAllowed(['jpg', 'png', 'jpeg', 'webp'], 'Please upload a jpg or png file')]
-	else:
-		# article already exists (editing existing article) -> populate form
-		article = load_article(article_id)
-
-		form = ArticleForm(obj=article)
-		form.cover_image.validators = [FileAllowed(['jpg', 'png', 'jpeg', 'webp'], 'Please upload a jpg or png file')]
-		form.article_tags.data = article.tags
-	return render_template('edit.html', form=form, article=article, article_id=article_id, current_user=current_user)
+	return render_template('edit.html', form=form, article=old_article, article_id=article_id,
+	                       current_user=current_user)
 
 
 @app.route('/login/', methods=['GET', 'POST'])

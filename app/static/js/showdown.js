@@ -29,14 +29,37 @@ function setup() {
 				method: 'POST',
 				body: formData
 			});
-			console.log(response);
 			if (response.redirected) {
 				window.location.href = response.url;
+				return;
+			}
+			// not redirected -> the article was not saved, show the errors without reloading so that no work is lost
+			const page = new DOMParser().parseFromString(await response.text(), "text/html");
+			const errors = [...page.querySelectorAll("#form-errors li")].map((li) => li.textContent);
+			if (errors.length > 0) {
+				showErrors(errors);
+			} else if (response.status === 403) {
+				showErrors(["Not saved: you are logged out. Log in from another tab, then press Save again."]);
+			} else if (response.status === 413) {
+				showErrors(["Not saved: the cover image is too large (the limit is 16 MB)."]);
+			} else {
+				showErrors([`Not saved: the server returned an error (${response.status}).`]);
 			}
 		} catch (error) {
 			console.error(error);
+			showErrors(["Not saved: could not reach the server."]);
 		}
 	}
+}
+
+function showErrors(errors) {
+	const list = document.getElementById("form-errors");
+	list.replaceChildren(...errors.map((message) => {
+		const item = document.createElement("li");
+		item.textContent = message;
+		return item;
+	}));
+	list.scrollIntoView({block: "center"});
 }
 
 function eventCallbackBody(event) {
@@ -53,12 +76,13 @@ function setVal(elem, target) {
 
 function convertToHTML(md) {
 	const converter = new showdown.Converter();
-	converter.simpleLineBreaks = true;
+	converter.setOption('simpleLineBreaks', true);
 	return converter.makeHtml(md);
 }
 
 function convertToMarkdown(html) {
 	const converter = new showdown.Converter();
-	converter.simpleLineBreaks = true;
-	return converter.makeMarkdown(html);
+	converter.setOption('simpleLineBreaks', true);
+	// showdown turns a line break into '<br>' and a blank line, which would become a new paragraph when saved
+	return converter.makeMarkdown(html).replace(/<br\s*\/?>\n\n[ ]?/g, "\n");
 }

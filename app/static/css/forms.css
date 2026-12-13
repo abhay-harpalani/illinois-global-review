@@ -12,8 +12,9 @@ form fieldset {
 }
 
 .rendered-showdown-output {
-	/* same width and font size as an actual article */
-	width: 40rem;
+	/* same width and font size as an actual article, narrower if it doesn't fit next to the form */
+	max-width: 40rem;
+	margin-right: 1rem;
 	font-size: 1.25em;
 }
 
