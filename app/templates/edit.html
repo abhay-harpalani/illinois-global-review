@@ -1,4 +1,4 @@
-{% from "macros.html" import get_form_head %}
+{% from "macros.html" import get_form_head, get_form_errors %}
 <!DOCTYPE html>
 <html lang="en">
     {{ get_form_head("Edit") }}
@@ -12,21 +12,12 @@
                     <p>{{ form.author.label }} {{ form.author(size=32) }}</p>
                     <p>{{ form.body.label }} {{ form.body(rows=32, cols=80) }}</p>
                     <p>{{ form.cover_image.label }} {{ form.cover_image() }}</p>
-                    {% if form.cover_image.errors %}
-                        <span class="error">{{ form.cover_image.errors[0] }}</span>
-                    {% endif %}
                     <p>{{ form.cover_image_alt_text.label }} {{ form.cover_image_alt_text(size=32) }}</p>
                     <p>{{ form.cover_image_source.label }} {{ form.cover_image_source(size=32) }}</p>
                     <p>{{ form.citation.label }} {{ form.citation(rows=1, cols=80) }}</p>
                     <legend>Tags</legend>
                     <p>{{ form.article_tags.label }} {{ form.article_tags(size=6) }}</p>
-                    {% with messages = get_flashed_messages() %}
-                        <ul class="errors">
-                        {% for error in messages %}
-                            <li>{{ error }}</li>
-                        {% endfor %}
-                        </ul>
-                    {% endwith %}
+                    {{ get_form_errors(form) }}
                     <button type="submit">Save</button>
                 </form>
             </div>

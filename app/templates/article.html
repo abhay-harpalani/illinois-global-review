@@ -15,7 +15,12 @@
         <img src="{{ article.cover_image_name }}" alt="{{ article.cover_image_alt_text }}">
     </div>
     <div class="image-source font-size-article-content">
-        <a href="{{ article.cover_image_source }}"><p>Image Source</p></a>
+        {% if article.cover_image_source.startswith(('http://', 'https://')) %}
+            <a href="{{ article.cover_image_source }}"><p>Image Source</p></a>
+        {% else %}
+            {# some sources are a credit instead of a link, for example 'Designed by Author' #}
+            <p>Image Source: {{ article.cover_image_source }}</p>
+        {% endif %}
     </div>
     <div class="article-content font-size-article-content">
         <div>{{ article.body|safe }}</div>

@@ -1,21 +1,15 @@
-{% from "macros.html" import get_form_head %}
+{% from "macros.html" import get_form_head, get_form_errors %}
 <!DOCTYPE html>
 <html lang="en">
     {{ get_form_head("Login") }}
     <body>
         <h1 class="form-header left-aligned-text font-size-title">Login</h1>
-        <form action="/login" method="POST">
+        <form action="/login/" method="POST">
             {{ form.hidden_tag() }}
             <p>{{ form.username.label }}{{ form.username(size=32) }}</p>
             <p>{{ form.password.label }}{{ form.password(size=32) }}</p>
             <p>{{ form.remember_me.label }}{{ form.remember_me(size=32) }}</p>
-            {% with messages = get_flashed_messages() %}
-                <ul class="errors">
-                {% for error in messages %}
-                    <li>{{ error }}</li>
-                {% endfor %}
-                </ul>
-            {% endwith %}
+            {{ get_form_errors(form) }}
             <button type="submit">Login</button>
         </form>
     </body>
