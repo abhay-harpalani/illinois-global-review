@@ -3,7 +3,7 @@ from datetime import datetime
 import os
 import os.path
 import re
-from flask import Flask, redirect, url_for, render_template, flash, request, send_file, make_response
+from flask import Flask, abort, redirect, url_for, render_template, flash, request, send_file, make_response
 from flask_login import LoginManager, login_user, logout_user, current_user
 from jinja2 import TemplateError
 from flask_wtf import FlaskForm
@@ -176,17 +176,24 @@ def load_user(user_id: str) -> User | None:
 	return User(username=username, hashed_password=hashed_password, email=email, name=name)
 
 
+# article_id comes from the URL and is used as a file name
+def is_valid_article_id(article_id: str) -> bool:
+	return re.fullmatch(r'[A-Za-z0-9_-]+', article_id) is not None
+
+
 # returns Article object with the given id if found
 # otherwise returns None if an error was encountered
 def load_article(article_id: str) -> Any | None:
+	if not is_valid_article_id(article_id):
+		return None
 	article_path = f'articles/{article_id}.json'
 	try:
 		with open(article_path, 'r') as f:
 			try:
 				# return Article and no error if json is valid
 				return json.load(f, object_hook=lambda d: Article(**d))
-			except json.JSONDecodeError as err:
-				print(f'load_article: json decode error for id {article_id}')
+			except (json.JSONDecodeError, TypeError) as err:
+				print(f'load_article: could not parse article with id {article_id}: {err}')
 				return None
 	except FileNotFoundError:
 		print(f'load_article: file not found error for id {article_id}')
@@ -229,8 +236,21 @@ def get_all_articles() -> List[Article]:
 				continue
 			article_list.append(art)
 	# sort article_list in descending order so that most recent articles are towards the top of the page
-	article_list.sort(key=lambda article: article.creation_date_epoch, reverse=True)
+	article_list.sort(key=lambda article: int(article.creation_date_epoch), reverse=True)
 	return article_list
+
+
+''' error pages '''
+
+
+@app.errorhandler(403)
+def forbidden(err):
+	return render_template('403.html', current_user=current_user), 403
+
+
+@app.errorhandler(404)
+def page_not_found(err):
+	return render_template('404.html', current_user=current_user), 404
 
 
 ''' routing functions '''
@@ -255,10 +275,9 @@ def articles(article_id: str):
 	# load article and redirect to edit page if it does not exist
 	article = load_article(article_id)
 	if article is None:
-		if current_user.is_authenticated:
+		if current_user.is_authenticated and is_valid_article_id(article_id):
 			return redirect(url_for('edit', article_id=article_id))
-		else:
-			return render_template('404.html', current_user=current_user)
+		abort(404)
 	return render_template('article.html', title=article.title, article=article, current_user=current_user)
 
 
@@ -300,7 +319,7 @@ def tags(requested_tag: str):
 @app.route('/edit_tags/', methods=['GET', 'POST'])
 def edit_tags(new_tag: str = None):
 	if not current_user.is_authenticated:
-		return render_template('403.html', current_user=current_user)
+		abort(403)
 	form = TagEditForm()
 	if form.validate_on_submit():
 		# edit tag list
@@ -329,7 +348,7 @@ def directory():
 @app.route('/edit/', methods=['GET', 'POST'])
 def edit(article_id: str = None):
 	if not current_user.is_authenticated:
-		return render_template('403.html', current_user=current_user)
+		abort(403)
 	form = ArticleForm()
 	if form.validate_on_submit():
 		if article_id is None:
@@ -421,7 +440,7 @@ def new_user(new_user_otp):
 		new_user_otp_list = f.read().split('\n')
 
 	if new_user_otp not in new_user_otp_list:
-		return render_template('403.html', current_user=current_user)
+		abort(403)
 
 	form = NewUserForm()
 	if form.validate_on_submit():
@@ -458,7 +477,7 @@ def new_user(new_user_otp):
 @app.route('/dashboard/', methods=['GET'])
 def dashboard():
 	if not current_user.is_authenticated:
-		return render_template('403.html', current_user=current_user)
+		abort(403)
 	return render_template('dashboard.html', article_list=get_all_articles(), current_user=current_user)
 
 
