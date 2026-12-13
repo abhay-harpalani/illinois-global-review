@@ -4,7 +4,7 @@
     {{ get_form_head("Login") }}
     <body>
         <h1 class="form-header left-aligned-text font-size-title">Login</h1>
-        <form action="/login" method="POST">
+        <form action="/login/" method="POST">
             {{ form.hidden_tag() }}
             <p>{{ form.username.label }}{{ form.username(size=32) }}</p>
             <p>{{ form.password.label }}{{ form.password(size=32) }}</p>

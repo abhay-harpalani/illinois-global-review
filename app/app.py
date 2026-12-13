@@ -2,6 +2,7 @@ import time
 from datetime import datetime
 import os
 import os.path
+import re
 from flask import Flask, redirect, url_for, render_template, flash, request, send_file, make_response
 from flask_login import LoginManager, login_user, logout_user, current_user
 from jinja2 import TemplateError
@@ -125,14 +126,17 @@ class User:
 	hashed_password: str
 	email: str
 
-	''' these 4 methods are needed for the login manager '''
+	''' these 3 properties and get_id() are needed for the login manager '''
 
+	@property
 	def is_authenticated(self) -> bool:
 		return True
 
+	@property
 	def is_active(self) -> bool:
 		return True
 
+	@property
 	def is_anonymous(self) -> bool:
 		return False
 
@@ -152,6 +156,9 @@ class SitemapURL:
 
 @login_manager.user_loader
 def load_user(user_id: str) -> User | None:
+	# user_id can come straight from the login form, don't let it point outside of the users directory
+	if re.search(r'[/\\\0]', user_id):
+		return None
 	try:
 		with open(f'users/{user_id}.txt', 'r') as f:
 			user_file = f.read()
@@ -392,19 +399,11 @@ def login():
 		password = form.password.data
 		remember_me = form.remember_me.data
 
-		if not os.path.isfile(f'users/{username}.txt'):
-			# user tried to log in to account that doesn't exist
+		# user is None if the account doesn't exist
+		user = load_user(username)
+		if user is None or not bcrypt.checkpw(password.encode('utf-8'), user.hashed_password.encode('utf-8')):
 			flash('Invalid username or password.', 'danger')
-			return render_template('login.html', form=form, current_user=current_user)
 		else:
-			with open(f'users/{username}.txt', 'r') as f:
-				# get hashed_password line from user file
-				hashed_password = f.readlines()[1]
-			user = load_user(username)
-
-			if bcrypt.checkpw(password.encode('utf-8'), hashed_password.encode('utf-8')):
-				flash('Invalid username or password.', 'danger')
-				return render_template('login.html', form=form, current_user=current_user)
 			login_user(user, remember=remember_me)
 			return redirect(url_for('dashboard'))
 	return render_template('login.html', form=form, current_user=current_user)
