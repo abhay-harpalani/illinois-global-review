@@ -5,6 +5,7 @@ import re
 import shutil
 
 import pytest
+from PIL import Image, ImageCms
 
 # the app opens its files relative to the current directory, so it is imported inside of a temporary directory
 # this way the tests never touch the real articles, users, or tags
@@ -53,11 +54,18 @@ def is_logged_in(client) -> bool:
 	return client.get('/dashboard/').status_code == 200
 
 
+def make_image(image_format='JPEG', size=(60, 40), color='red', mode='RGB', **options):
+	file = io.BytesIO()
+	Image.new(mode, size, color).save(file, image_format, **options)
+	file.seek(0)
+	return file
+
+
 def article_data(**changes):
 	data = {
 		'title': 'test title', 'author': 'test author', 'body': '<p>test body</p>', 'citation': '',
 		'cover_image_alt_text': 'alt', 'cover_image_source': 'https://example.com', 'article_tags': ['asia', 'europe'],
-		'cover_image': (io.BytesIO(b'image'), 'cover.jpg'),
+		'cover_image': (make_image(), 'cover.jpg'),
 	}
 	data.update(changes)
 	return {k: v for k, v in data.items() if v is not None}
@@ -136,12 +144,78 @@ def test_new_article(staff):
 @pytest.mark.parametrize('changes, message', [
 	({'cover_image': None}, 'Please upload a cover image.'),
 	({'cover_image': (io.BytesIO(b'<script>'), 'page.html')}, 'Please upload one of these file types'),
+	({'cover_image': (io.BytesIO(b'not an image'), 'cover.jpg')}, 'The cover image could not be read'),
 	({'title': ''}, 'Title: This field is required.'),
 ])
 def test_new_article_errors_are_shown(staff, changes, message):
 	assert message in staff.post('/edit/123.html', data=article_data(**changes)).text
 	assert os.listdir('articles') == []
 	assert os.listdir('static/article_img') == []
+
+
+def upload_image(staff, file, filename) -> Image.Image:
+	response = staff.post('/edit/123.html', data=article_data(cover_image=(file, filename)))
+	assert response.location == '/articles/123.html'
+	assert read_article()['cover_image_name'] == '/static/article_img/123.jpg'
+	assert os.listdir('static/article_img') == ['123.jpg']
+	image = Image.open('static/article_img/123.jpg')
+	assert (image.format, image.mode) == ('JPEG', 'RGB')
+	return image
+
+
+def is_close(color, expected) -> bool:
+	return all(abs(a - b) <= 6 for a, b in zip(color, expected))
+
+
+@pytest.mark.parametrize('image_format, filename', [
+	('JPEG', 'a.JPG'), ('JPEG', 'a.jpeg'), ('PNG', 'a.png'), ('WEBP', 'a.webp'), ('AVIF', 'a.avif'),
+])
+def test_image_is_converted_to_jpg(staff, image_format, filename):
+	image = upload_image(staff, make_image(image_format), filename)
+	assert image.size == (60, 40)
+	assert is_close(image.getpixel((30, 20)), (255, 0, 0))
+
+
+@pytest.mark.parametrize('size, expected', [
+	((7680, 400), (3840, 200)), ((3840, 100), (3840, 100)), ((100, 5000), (100, 5000)),
+])
+def test_wide_images_are_downsized(staff, size, expected):
+	assert upload_image(staff, make_image(size=size), 'a.jpg').size == expected
+
+
+def test_transparent_image_gets_site_background(staff):
+	image = upload_image(staff, make_image('PNG', mode='RGBA', color=(0, 0, 0, 0)), 'a.png')
+	assert is_close(image.getpixel((30, 20)), (255, 251, 246))
+
+
+def test_cmyk_image(staff):
+	image = upload_image(staff, make_image(mode='CMYK', color=(0, 255, 255, 0)), 'a.jpg')
+	assert is_close(image.getpixel((30, 20)), (255, 0, 0))
+
+
+def test_sideways_photo_is_rotated_and_loses_metadata(staff):
+	exif = Image.Exif()
+	exif[0x0112] = 6  # orientation: rotate 90 degrees
+	exif[0x010F] = 'camera maker'
+	image = upload_image(staff, make_image(exif=exif), 'a.jpg')
+	assert image.size == (40, 60)
+	assert len(image.getexif()) == 0
+
+
+def test_color_profile_is_kept(staff):
+	profile = ImageCms.ImageCmsProfile(ImageCms.createProfile('sRGB')).tobytes()
+	assert upload_image(staff, make_image('PNG', icc_profile=profile), 'a.png').info['icc_profile'] == profile
+
+
+def test_bad_image_does_not_change_existing_article(staff):
+	staff.post('/edit/123.html', data=article_data())
+	old = read_article()
+	with open('static/article_img/123.jpg', 'rb') as f:
+		old_image = f.read()
+	staff.post('/edit/123.html', data=article_data(title='new', cover_image=(io.BytesIO(old_image[:200]), 'a.jpg')))
+	assert read_article() == old
+	with open('static/article_img/123.jpg', 'rb') as f:
+		assert f.read() == old_image
 
 
 def test_edit_article(staff):

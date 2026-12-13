@@ -3,6 +3,7 @@ from datetime import datetime
 import os
 import os.path
 import re
+from io import BytesIO
 import secrets
 from flask import Flask, abort, redirect, url_for, render_template, flash, send_file, make_response
 from flask_login import LoginManager, login_user, logout_user, current_user
@@ -14,6 +15,7 @@ from typing import List, Any, Dict
 from dataclasses import dataclass
 from dotenv import load_dotenv, dotenv_values
 import bcrypt
+from PIL import Image, ImageOps
 from random import randint
 import json
 
@@ -53,6 +55,10 @@ login_manager = LoginManager()
 login_manager.init_app(app)
 
 ALLOWED_IMAGE_EXTENSIONS = ['jpg', 'jpeg', 'png', 'webp', 'avif']
+# width in pixels of the widest laptop screens (4K)
+MAX_IMAGE_WIDTH = 3840
+# from 0 to 95, lower means smaller files but worse quality
+JPG_QUALITY = 80
 
 
 class NewUserForm(FlaskForm):
@@ -247,6 +253,29 @@ def get_all_articles() -> List[Article]:
 	return article_list
 
 
+# converts an uploaded image to a compressed jpg that is at most MAX_IMAGE_WIDTH pixels wide
+# raises an exception if the file is not a valid image
+def convert_to_jpg(image_file) -> bytes:
+	image = Image.open(image_file, formats=['JPEG', 'PNG', 'WEBP', 'AVIF'])
+	# keep the color profile so that colors don't change, greyscale and CMYK profiles don't work after converting to RGB
+	color_profile = image.info.get('icc_profile') if image.mode in ('RGB', 'RGBA', 'P') else None
+	# phones save photos sideways with a note on how to rotate them, the note is lost when converting
+	image = ImageOps.exif_transpose(image)
+	if image.width > MAX_IMAGE_WIDTH:
+		new_height = max(1, round(image.height * MAX_IMAGE_WIDTH / image.width))
+		image = image.resize((MAX_IMAGE_WIDTH, new_height), Image.Resampling.LANCZOS)
+	if image.has_transparency_data:
+		# jpgs can't be transparent, use the background color of the site (--igr-tan in styles.css)
+		image = image.convert('RGBA')
+		background = Image.new('RGBA', image.size, '#fffbf6')
+		image = Image.alpha_composite(background, image)
+
+	output = BytesIO()
+	image.convert('RGB').save(output, 'JPEG', quality=JPG_QUALITY, optimize=True, progressive=True,
+	                          icc_profile=color_profile)
+	return output.getvalue()
+
+
 # one-time passcodes that have not been used yet
 def load_otp_list() -> List[str]:
 	try:
@@ -374,19 +403,28 @@ def edit(article_id: str = None):
 		# keep the current image if a new one isn't uploaded
 		form.cover_image.validators = [image_allowed]
 
-	if form.validate_on_submit():
+	new_image = None
+	is_valid = form.validate_on_submit()
+	if is_valid and form.cover_image.data:
+		try:
+			new_image = convert_to_jpg(form.cover_image.data)
+		except Exception as err:
+			print(f'edit: could not convert cover image for id {article_id}: {err}')
+			flash('The cover image could not be read, please try a different file.', 'danger')
+			is_valid = False
+
+	if is_valid:
 		now = str(int(time.time()))
 		# only update creation date if we are creating a new article
 		# if editing an existing article keep date the same
 		creation_date_epoch = now if old_article is None else old_article.creation_date_epoch
 
 		# handle cover image
-		cover_image = form.cover_image.data
-		if cover_image:
+		if new_image is not None:
 			# this is a new article or we are editing the image in an existing article
-			_, file_extension = os.path.splitext(cover_image.filename)
-			cover_image_path = os.path.join('static/article_img', article_id + file_extension.lower())
-			cover_image.save(cover_image_path)  # save uploaded image, overwrites old image if it has the same name
+			cover_image_path = f'static/article_img/{article_id}.jpg'
+			with open(cover_image_path, 'wb') as f:
+				f.write(new_image)
 			cover_image_name = '/' + cover_image_path
 		else:
 			# this is an existing article and the image is not being edited
