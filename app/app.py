@@ -6,7 +6,6 @@ import re
 import secrets
 from flask import Flask, abort, redirect, url_for, render_template, flash, request, send_file, make_response
 from flask_login import LoginManager, login_user, logout_user, current_user
-from jinja2 import TemplateError
 from flask_wtf import FlaskForm
 from flask_wtf.file import FileField, FileAllowed, FileRequired
 from wtforms import BooleanField, StringField, PasswordField, TextAreaField, SelectMultipleField, FieldList, FormField
@@ -35,14 +34,16 @@ load_dotenv()
 if not os.path.exists('app_files/tags.json'):
 	print('tags.json file not present')
 	exit(1)
+
+
 # keys are url subpaths and values are formatted tags names (e.g. north_america: North America)
-url_to_tag_dict: Dict[str, str] = dict()
-# load tags from json file
-with open('app_files/tags.json', 'r') as f:
-	data = json.load(f)
-	assert isinstance(data, dict)
-	url_to_tag_dict = data
-print(f'url_to_tag_dict: {url_to_tag_dict}')
+# always read from the file, since the server can run several processes and any of them may have added a tag
+def load_tags() -> Dict[str, str]:
+	with open('app_files/tags.json', 'r') as f:
+		tag_dict = json.load(f)
+	assert isinstance(tag_dict, dict)
+	return tag_dict
+
 
 app.secret_key = dotenv_values('.env')['SECRET']
 login_manager = LoginManager()
@@ -85,15 +86,8 @@ class ArticleForm(FlaskForm):
 	# not required, it may be possible for an article to not need citations
 	citation = TextAreaField('Citation')
 
-	# convert dict to list of tuples
-	article_tags = SelectMultipleField('Select any relevant tags:',
-	                                   choices=[(k, v) for k, v in url_to_tag_dict.items()])
-
-
-# updates the ArticleForm class, call this when url_to_tag_dict is updated
-def update_articleform_tag_choices():
-	ArticleForm.article_tags = SelectMultipleField('Select any relevant tags:',
-	                                               choices=[(k, v) for k, v in url_to_tag_dict.items()])
+	# choices is a function so that newly added tags show up, converts dict to list of tuples
+	article_tags = SelectMultipleField('Select any relevant tags:', choices=lambda: list(load_tags().items()))
 
 
 class TagEditForm(FlaskForm):
@@ -284,7 +278,7 @@ def index():
 	# articles_small_card is a list of lists, where each inner element is a row of Article objects to be displayed
 	articles_small_card = [article_list[i:i + 3] for i in range(2, min(17, len(article_list)), 3)]
 	return render_template('index.html', title='Home', articles_big_card=articles_big_card,
-	                       articles_small_card=articles_small_card, url_to_tag_dict=url_to_tag_dict,
+	                       articles_small_card=articles_small_card, url_to_tag_dict=load_tags(),
 	                       current_user=current_user)
 
 
@@ -305,50 +299,36 @@ def articles(article_id: str):
 def tags(requested_tag: str):
 	# get requested tag as formatted string
 	# for example 'North America' rather than 'north_america'
+	url_to_tag_dict = load_tags()
 	if requested_tag not in url_to_tag_dict:
 		print('error: tag not found')
 		return redirect('/')
 	formatted_tag = url_to_tag_dict[requested_tag]
 
-	tagged_article_list = []
-	for filename in os.listdir('articles/'):
-		full_filename = os.path.join('articles/', filename)
-		# only add to article list if it is a file
-		if os.path.isfile(full_filename):
-			art = load_article(filename[:-len('.json')])
-			if art is None:
-				print(f'tag({requested_tag}): error loading article {filename} with path {full_filename}')
-				continue
-			# only include articles with specified tag
-			if requested_tag in art.tags:
-				tagged_article_list.append(art)
-	# sort tagged_article_list in descending order so that the most recent articles are towards front of list
-	tagged_article_list.sort(key=lambda article: article.creation_date_epoch, reverse=True)
-
+	# get_all_articles is already sorted so that the most recent articles are towards front of list
+	tagged_article_list = [art for art in get_all_articles() if requested_tag in art.tags]
 	tagged_articles = [tagged_article_list[i:i + 3] for i in range(0, len(tagged_article_list), 3)]
-	try:
-		return render_template('tag.html', title=formatted_tag, tagged_articles=tagged_articles,
-		                       current_user=current_user)
-	except TemplateError:
-		print('error rendering tag', requested_tag)
-		return redirect('/')
+	return render_template('tag.html', title=formatted_tag, tagged_articles=tagged_articles,
+	                       current_user=current_user)
 
 
 @app.route('/edit_tags/', methods=['GET', 'POST'])
-def edit_tags(new_tag: str = None):
+def edit_tags():
 	if not current_user.is_authenticated:
 		abort(403)
 	form = TagEditForm()
 	if form.validate_on_submit():
 		# edit tag list
-		global url_to_tag_dict
-		url_name = form.new_tag.data.lower().replace(' ', '_')
-		if url_name in url_to_tag_dict:
+		url_to_tag_dict = load_tags()
+		tag_name = form.new_tag.data.strip()
+		# only keep characters that are safe in a URL, for example 'War & Peace' becomes 'war_peace'
+		url_name = re.sub(r'[^a-z0-9]+', '_', tag_name.lower()).strip('_')
+		if not url_name:
+			flash('Tag names must contain at least one letter or number.', 'danger')
+		elif url_name in url_to_tag_dict:
 			flash('That tag already exists, please pick a different one.', 'danger')
 		else:
-			url_to_tag_dict[url_name] = form.new_tag.data
-			update_articleform_tag_choices()
-
+			url_to_tag_dict[url_name] = tag_name
 			with open('app_files/tags.json', 'w') as f:
 				f.write(json.dumps(url_to_tag_dict, indent=4))
 			return redirect(url_for('dashboard'))
