@@ -3,18 +3,19 @@ from datetime import datetime
 import os
 import os.path
 import re
+import secrets
 from flask import Flask, abort, redirect, url_for, render_template, flash, request, send_file, make_response
 from flask_login import LoginManager, login_user, logout_user, current_user
 from jinja2 import TemplateError
 from flask_wtf import FlaskForm
 from flask_wtf.file import FileField, FileAllowed, FileRequired
 from wtforms import BooleanField, StringField, PasswordField, TextAreaField, SelectMultipleField, FieldList, FormField
-from wtforms.validators import DataRequired, EqualTo, Length
+from wtforms.validators import DataRequired, EqualTo, Length, Regexp
 from typing import List, Any, Dict
 from dataclasses import dataclass
 from dotenv import load_dotenv, dotenv_values
 import bcrypt
-from random import choices, randint
+from random import randint
 import json
 
 app = Flask(__name__)
@@ -25,10 +26,8 @@ app.config['MAX_CONTENT_LENGTH'] = 16 * 1024 * 1024
 # create .env if it doesn't exist (used for user sessions)
 try:
 	with open('.env', 'x') as f:
-		# set key as 64 character long random string
-		ascii_chars = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'
-		new_secret = ''.join(choices(ascii_chars, k=64))
-		f.write(f'SECRET={new_secret}')
+		# set key as 64 character long random string (must be unpredictable, it signs the login cookies)
+		f.write(f'SECRET={secrets.token_hex(32)}')
 except FileExistsError:
 	pass
 load_dotenv()
@@ -51,9 +50,18 @@ login_manager.init_app(app)
 
 
 class NewUserForm(FlaskForm):
-	email = StringField('Email Address', validators=[DataRequired(), Length(min=7)])
-	name = StringField('Full Name (First Last)', validators=[DataRequired(), Length(min=3)])
-	username = StringField('Username', validators=[DataRequired(), Length(min=4, max=25)])
+	# user files store one value per line, so none of these values can contain a line break
+	email = StringField('Email Address', validators=[
+		DataRequired(), Length(min=7), Regexp(r'[^\r\n]+\Z', message='Must be a single line.')
+	])
+	name = StringField('Full Name (First Last)', validators=[
+		DataRequired(), Length(min=3), Regexp(r'[^\r\n]+\Z', message='Must be a single line.')
+	])
+	# the username is used as a file name
+	username = StringField('Username', validators=[
+		DataRequired(), Length(min=4, max=25),
+		Regexp(r'[A-Za-z0-9_.-]+\Z', message='Only letters, numbers, dots, dashes, and underscores are allowed.')
+	])
 	password = PasswordField('Password', validators=[DataRequired(), Length(min=10, max=50)])
 	confirm_password = PasswordField('Confirm Password', validators=[
 		EqualTo('password', message='Passwords must match.'), Length(min=10)
@@ -238,6 +246,16 @@ def get_all_articles() -> List[Article]:
 	# sort article_list in descending order so that most recent articles are towards the top of the page
 	article_list.sort(key=lambda article: int(article.creation_date_epoch), reverse=True)
 	return article_list
+
+
+# one-time passcodes that have not been used yet
+def load_otp_list() -> List[str]:
+	try:
+		with open('new_user_otp_list.txt', 'r') as f:
+			return f.read().split()
+	except FileNotFoundError:
+		# no passcodes have been made yet
+		return []
 
 
 ''' error pages '''
@@ -436,10 +454,7 @@ def logout():
 
 @app.route('/new_user/<new_user_otp>', methods=['GET', 'POST'])
 def new_user(new_user_otp):
-	with open('new_user_otp_list.txt', 'r') as f:
-		new_user_otp_list = f.read().split('\n')
-
-	if new_user_otp not in new_user_otp_list:
+	if new_user_otp not in load_otp_list():
 		abort(403)
 
 	form = NewUserForm()
@@ -463,12 +478,10 @@ def new_user(new_user_otp):
 			user = load_user(username)
 			login_user(user)
 
-			with open('new_user_otp_list.txt', 'r') as f:
-				old_content = f.read().split('\n')
-			old_content.remove(str(new_user_otp))
-			new_content = '\n'.join(old_content)
+			# the passcode can't be used again
+			remaining_otps = [otp for otp in load_otp_list() if otp != new_user_otp]
 			with open('new_user_otp_list.txt', 'w') as f:
-				f.write(new_content)
+				f.write(''.join(otp + '\n' for otp in remaining_otps))
 
 			return redirect(url_for('dashboard'))
 	return render_template('new_user.html', form=form, otp=new_user_otp, current_user=current_user)
