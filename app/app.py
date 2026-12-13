@@ -4,7 +4,7 @@ import os
 import os.path
 import re
 import secrets
-from flask import Flask, abort, redirect, url_for, render_template, flash, request, send_file, make_response
+from flask import Flask, abort, redirect, url_for, render_template, flash, send_file, make_response
 from flask_login import LoginManager, login_user, logout_user, current_user
 from flask_wtf import FlaskForm
 from flask_wtf.file import FileField, FileAllowed, FileRequired
@@ -485,12 +485,13 @@ def sitemap():
 	sitemap_urls = []
 	all_articles = get_all_articles()
 
-	# base_url will be 'https://globalreview.web.illinois.edu/' on main site
-	base_url = request.url_root
 	for art in all_articles:
-		art_loc = base_url + art.article_id
+		# for example https://globalreview.web.illinois.edu/articles/123.html
+		art_loc = url_for('articles', article_id=art.article_id, _external=True)
+		# edit_date_epoch is 0 for articles that have not been edited since edit dates started being saved
+		last_mod_epoch = max(int(art.creation_date_epoch), int(art.edit_date_epoch))
 		# formatted as YYYY-MM-DD, for example 2024-12-31
-		art_last_mod = time.strftime('%Y-%m-%d')
+		art_last_mod = time.strftime('%Y-%m-%d', time.localtime(last_mod_epoch))
 		obj = SitemapURL(loc=art_loc, lastmod=art_last_mod)
 		sitemap_urls.append(obj)
 
