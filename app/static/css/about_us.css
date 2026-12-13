@@ -20,3 +20,24 @@
 .about-us-text {
     margin: 1rem;
 }
+
+
+/* stack the image on top of the text on screens < 950 px wide */
+@media screen and (max-width: 950px) {
+    .about-us-main {
+        margin: 1rem 0;
+    }
+
+    .about-us-entry {
+        flex-direction: column;
+    }
+
+    .about-us-img-wrapper {
+        height: auto;
+    }
+
+    .about-us-img {
+        width: 100%;
+        height: auto;
+    }
+}
