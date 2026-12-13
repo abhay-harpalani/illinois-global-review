@@ -92,6 +92,19 @@
         <a href="/login/"><h3>Staff Login</h3></a>
     </footer>
 {% endmacro %}
+{# lists everything that went wrong when submitting a form, showdown.js looks for the form-errors id #}
+{% macro get_form_errors(form) %}
+    <ul class="errors" id="form-errors">
+        {% for message in get_flashed_messages() %}
+            <li>{{ message }}</li>
+        {% endfor %}
+        {% for field in form %}
+            {% for error in field.errors %}
+                <li>{{ field.label.text }}: {{ error }}</li>
+            {% endfor %}
+        {% endfor %}
+    </ul>
+{% endmacro %}
 {% macro get_form_head(title) %}
     <head>
         <meta http-equiv="Content-Type" content="text/html; charset=UTF-8">
