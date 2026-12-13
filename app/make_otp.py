@@ -1,14 +1,18 @@
 import secrets
 
+from app import app, hash_signup_code
+from models import SignupCode, db
+
 
 # makes one-time passcode which can be used to make a single account
-# no args -> assume running in ./app
-def make_otp(path_to_otp_list='new_user_otp_list.txt'):
-	with open(path_to_otp_list, "a") as f:
-		new_otp = secrets.token_urlsafe(16)
-		f.write(new_otp + "\n")
-		return new_otp
+# the code is only shown once, since the database stores a hash of it
+def make_otp() -> str:
+	new_otp = secrets.token_urlsafe(16)
+	db.session.add(SignupCode(code_hash=hash_signup_code(new_otp)))
+	db.session.commit()
+	return new_otp
 
 
 if __name__ == '__main__':
-	print(make_otp())
+	with app.app_context():
+		print(make_otp())

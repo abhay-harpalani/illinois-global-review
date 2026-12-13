@@ -16,7 +16,10 @@ function setup() {
 		e.preventDefault();
 		const form = e.currentTarget;
 		const url = form.action;
+		const saveButton = form.querySelector("button[type=submit]");
 
+		// otherwise pressing the button twice makes two articles
+		saveButton.disabled = true;
 		try {
 			const formData = new FormData(form);
 
@@ -49,6 +52,7 @@ function setup() {
 			console.error(error);
 			showErrors(["Not saved: could not reach the server."]);
 		}
+		saveButton.disabled = false;
 	}
 }
 

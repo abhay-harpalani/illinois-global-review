@@ -10,14 +10,14 @@
     <a href="/edit_tags/" class="new-article-button"><h3 class="font-size-card-small-subtitle">Edit Tags</h3></a>
     <div class="card-all-articles-column">
         {% for article in article_list %}
-        <a href="/articles/{{ article.article_id }}.html">
+        <a href="/articles/{{ article.id }}.html">
             <div class="card-all-articles">
                 <div class="card-all-articles-image-wrapper">
-                    <img src="{{ article.cover_image_name }}" alt="{{ article.cover_image_alt_text }}">
+                    <img src="{{ article.cover_image_path }}" alt="{{ article.cover_image_alt_text }}">
                 </div>
                 <div class="card-all-articles-text-wrapper">
                     <h2 class="font-size-card-small-title">{{ article.title }}</h2>
-                    <h3 class="card-small-subtitle font-size-card-small-subtitle">By {{ article.author }}</h3>
+                    <h3 class="card-small-subtitle font-size-card-small-subtitle">By {{ article.author.name }}</h3>
                 </div>
             </div>
         </a>

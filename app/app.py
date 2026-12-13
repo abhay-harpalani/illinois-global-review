@@ -1,23 +1,31 @@
-import time
-from datetime import datetime
+from datetime import datetime, timezone
+from hashlib import sha256
 import os
 import os.path
 import re
 from io import BytesIO
 import secrets
+from zoneinfo import ZoneInfo
 from flask import Flask, abort, redirect, url_for, render_template, flash, send_file, make_response
 from flask_login import LoginManager, login_user, logout_user, current_user
+from flask_migrate import Migrate
 from flask_wtf import FlaskForm
 from flask_wtf.file import FileField, FileAllowed, FileRequired
-from wtforms import BooleanField, StringField, PasswordField, TextAreaField, SelectMultipleField, FieldList, FormField
+from sqlalchemy import func, literal_column, select, update
+from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.engine import URL, make_url
+from sqlalchemy.exc import DataError, IntegrityError
+from sqlalchemy.orm import defer, joinedload, selectinload
+from werkzeug.routing import IntegerConverter
+from wtforms import BooleanField, StringField, PasswordField, TextAreaField, SelectMultipleField
 from wtforms.validators import DataRequired, EqualTo, Length, Regexp
-from typing import List, Any, Dict
+from typing import List
 from dataclasses import dataclass
 from dotenv import load_dotenv, dotenv_values
 import bcrypt
 from PIL import Image, ImageOps
-from random import randint
-import json
+
+from models import Article, Author, SignupCode, Tag, User, db
 
 app = Flask(__name__)
 
@@ -36,23 +44,26 @@ except FileExistsError:
 	pass
 load_dotenv()
 
-if not os.path.exists('app_files/tags.json'):
-	print('tags.json file not present')
-	exit(1)
+
+def get_database_url() -> URL:
+	if 'DATABASE_URL' not in os.environ:
+		raise RuntimeError('DATABASE_URL is missing from the .env file, see README.md for how to set up the database')
+	# the part before :// is set here so that both postgres:// and postgresql:// work
+	return make_url(os.environ['DATABASE_URL']).set(drivername='postgresql+psycopg')
 
 
-# keys are url subpaths and values are formatted tags names (e.g. north_america: North America)
-# always read from the file, since the server can run several processes and any of them may have added a tag
-def load_tags() -> Dict[str, str]:
-	with open('app_files/tags.json', 'r') as f:
-		tag_dict = json.load(f)
-	assert isinstance(tag_dict, dict)
-	return tag_dict
-
+app.config['SQLALCHEMY_DATABASE_URI'] = get_database_url()
+# check that a connection still works before using it, for example the database may have restarted
+app.config['SQLALCHEMY_ENGINE_OPTIONS'] = {'pool_pre_ping': True}
+db.init_app(app)
+Migrate(app, db, directory=os.path.join(app.root_path, 'migrations'))
 
 app.secret_key = dotenv_values('.env')['SECRET']
 login_manager = LoginManager()
 login_manager.init_app(app)
+
+# dates are shown in this time zone, the database stores them independently of any time zone
+SITE_TIME_ZONE = ZoneInfo('America/Chicago')
 
 ALLOWED_IMAGE_EXTENSIONS = ['jpg', 'jpeg', 'png', 'webp', 'avif']
 # width in pixels of the widest laptop screens (4K)
@@ -62,14 +73,8 @@ JPG_QUALITY = 80
 
 
 class NewUserForm(FlaskForm):
-	# user files store one value per line, so none of these values can contain a line break
-	email = StringField('Email Address', validators=[
-		DataRequired(), Length(min=7), Regexp(r'[^\r\n]+\Z', message='Must be a single line.')
-	])
-	name = StringField('Full Name (First Last)', validators=[
-		DataRequired(), Length(min=3), Regexp(r'[^\r\n]+\Z', message='Must be a single line.')
-	])
-	# the username is used as a file name
+	email = StringField('Email Address', validators=[DataRequired(), Length(min=7)])
+	name = StringField('Full Name (First Last)', validators=[DataRequired(), Length(min=3)])
 	username = StringField('Username', validators=[
 		DataRequired(), Length(min=4, max=25),
 		Regexp(r'[A-Za-z0-9_.-]+\Z', message='Only letters, numbers, dots, dashes, and underscores are allowed.')
@@ -86,7 +91,6 @@ class LoginForm(FlaskForm):
 	remember_me = BooleanField('Remember Me?')
 
 
-# all variables in this class correspond to a member variable of the Article class
 class ArticleForm(FlaskForm):
 	title = StringField('Title', validators=[DataRequired()])
 	author = StringField('Author', validators=[DataRequired()])
@@ -97,64 +101,22 @@ class ArticleForm(FlaskForm):
 	# not required, it may be possible for an article to not need citations
 	citation = TextAreaField('Citation')
 
-	# choices is a function so that newly added tags show up, converts dict to list of tuples
-	article_tags = SelectMultipleField('Select any relevant tags:', choices=lambda: list(load_tags().items()))
+	# choices is a function so that newly added tags show up
+	article_tags = SelectMultipleField('Select any relevant tags:',
+	                                   choices=lambda: [(tag.slug, tag.name) for tag in get_all_tags()])
 
 
 class TagEditForm(FlaskForm):
 	new_tag = StringField('Tag Name', validators=[DataRequired()])
 
 
-@dataclass
-class Article:
-	title: str
-	author: str
-	# id of the article, visible in URL
-	article_id: str
-	# creation date of the article represented as unix epoch time
-	creation_date_epoch: str
-	# date that the article was last edited
-	edit_date_epoch: str
-	# tags for the article (north america, europe, asia, africa, south america, oceania)
-	# abbreviated to 'na', 'sa', 'eu', 'af', 'as', 'oc'
-	tags: List[str]
-	# name of cover image so that /static/img/{cover_image_name} points to image location (includes file extension)
-	cover_image_name: str
-	# alt text for image for screen readers
-	cover_image_alt_text: str
-	# source text under image
-	cover_image_source: str
-	# citation at bottom of page, has different format when viewing article page
-	citation: str
-	# content of the article formatted with html tags
-	body: str
+# used in URLs that contain an article id, gives a 404 error if the id is too big for the database
+class ArticleIdConverter(IntegerConverter):
+	def __init__(self, url_map):
+		super().__init__(url_map, max=2 ** 63 - 1)
 
 
-# stores information on people allowed to manage articles
-@dataclass
-class User:
-	username: str
-	name: str
-	# hashed_password automatically salted with bcrypt
-	hashed_password: str
-	email: str
-
-	''' these 3 properties and get_id() are needed for the login manager '''
-
-	@property
-	def is_authenticated(self) -> bool:
-		return True
-
-	@property
-	def is_active(self) -> bool:
-		return True
-
-	@property
-	def is_anonymous(self) -> bool:
-		return False
-
-	def get_id(self) -> str:
-		return self.username
+app.url_map.converters['article_id'] = ArticleIdConverter
 
 
 # used for sitemap.xml
@@ -169,60 +131,14 @@ class SitemapURL:
 
 @login_manager.user_loader
 def load_user(user_id: str) -> User | None:
-	# user_id can come straight from the login form, don't let it point outside of the users directory
-	if re.search(r'[/\\\0]', user_id):
+	# before the database was added login cookies contained a username instead of an id, those users have to log in again
+	if not re.fullmatch(r'[1-9][0-9]{0,17}', user_id):
 		return None
-	try:
-		with open(f'users/{user_id}.txt', 'r') as f:
-			user_file = f.read()
-	except FileNotFoundError:
-		print(f'load_user({user_id}): could not find user')
-		return None
-	user_lines = user_file.split('\n')
-	if len(user_lines) != 4:
-		print(f'load_user({user_id}): file does not have exactly 4 lines (username, hashed_password, name, email)')
-		return None
-	username = user_lines[0]
-	hashed_password = user_lines[1]
-	name = user_lines[2]
-	email = user_lines[3]
-	return User(username=username, hashed_password=hashed_password, email=email, name=name)
-
-
-# article_id comes from the URL and is used as a file name
-def is_valid_article_id(article_id: str) -> bool:
-	return re.fullmatch(r'[A-Za-z0-9_-]+', article_id) is not None
-
-
-# returns Article object with the given id if found
-# otherwise returns None if an error was encountered
-def load_article(article_id: str) -> Any | None:
-	if not is_valid_article_id(article_id):
-		return None
-	article_path = f'articles/{article_id}.json'
-	try:
-		with open(article_path, 'r') as f:
-			try:
-				# return Article and no error if json is valid
-				return json.load(f, object_hook=lambda d: Article(**d))
-			except (json.JSONDecodeError, TypeError) as err:
-				print(f'load_article: could not parse article with id {article_id}: {err}')
-				return None
-	except FileNotFoundError:
-		print(f'load_article: file not found error for id {article_id}')
-		return None
-
-
-def save_article(article: Article) -> None:
-	article_path = f'articles/{article.article_id}.json'
-	with open(article_path, 'w') as f:
-		f.write(json.dumps(article.__dict__, indent=4))
+	return db.session.get(User, int(user_id))
 
 
 def get_article_creation_date_str(article: Article) -> str:
-	dt = datetime.fromtimestamp(int(article.creation_date_epoch))
-	ret = dt.strftime('%B %d, %Y')
-	return ret
+	return article.published_at.astimezone(SITE_TIME_ZONE).strftime('%B %d, %Y')
 
 
 @app.context_processor
@@ -236,21 +152,32 @@ def hash_password(password: str) -> str:
 	return pw.decode('utf-8')
 
 
-def get_all_articles() -> List[Article]:
-	article_list = []
-	# traverse through all articles and add them to article_list
-	for filename in os.listdir('articles/'):
-		full_filename = os.path.join('articles/', filename)
-		# only add to article list if it is a file that ends in .json
-		if os.path.isfile(full_filename) and full_filename[-len('.json'):] == '.json':
-			art = load_article(filename[:-len('.json')])
-			if art is None:
-				print(f'get_all_articles: error loading article {filename} with path {full_filename}')
-				continue
-			article_list.append(art)
-	# sort article_list in descending order so that most recent articles are towards the top of the page
-	article_list.sort(key=lambda article: int(article.creation_date_epoch), reverse=True)
-	return article_list
+# returns the most recent articles first, only includes articles with the given tag if there is one
+def get_articles(tag: Tag | None = None, limit: int | None = None) -> List[Article]:
+	query = (
+		select(Article)
+		# load the authors and tags of all articles at once instead of separately for each article
+		.options(joinedload(Article.author), selectinload(Article.tags))
+		# lists of articles never show the text of the article
+		.options(defer(Article.body), defer(Article.citation))
+		.order_by(Article.published_at.desc(), Article.id.desc())
+		.limit(limit)
+	)
+	if tag is not None:
+		query = query.where(Article.tags.contains(tag))
+	return list(db.session.scalars(query))
+
+
+def get_all_tags() -> List[Tag]:
+	return list(db.session.scalars(select(Tag).order_by(Tag.id)))
+
+
+# makes a new author if there isn't one with this name
+def get_or_make_author(name: str) -> Author:
+	# remove extra spaces so that they don't make a second author with the same name
+	name = ' '.join(name.split())
+	db.session.execute(insert(Author).values(name=name).on_conflict_do_nothing())
+	return db.session.scalars(select(Author).where(Author.name == name)).one()
 
 
 # converts an uploaded image to a compressed jpg that is at most MAX_IMAGE_WIDTH pixels wide
@@ -276,14 +203,9 @@ def convert_to_jpg(image_file) -> bytes:
 	return output.getvalue()
 
 
-# one-time passcodes that have not been used yet
-def load_otp_list() -> List[str]:
-	try:
-		with open('new_user_otp_list.txt', 'r') as f:
-			return f.read().split()
-	except FileNotFoundError:
-		# no passcodes have been made yet
-		return []
+def hash_signup_code(code: str) -> str:
+	# unlike passwords these are long and random, so they don't need a slow hash like bcrypt
+	return sha256(code.encode('utf-8')).hexdigest()
 
 
 ''' error pages '''
@@ -299,31 +221,32 @@ def page_not_found(err):
 	return render_template('404.html', current_user=current_user), 404
 
 
+# the request contained something the database can't store, for example a null character
+@app.errorhandler(DataError)
+def bad_request(err):
+	print(f'bad_request: {err.orig}')
+	return 'Bad request', 400
+
+
 ''' routing functions '''
 
 
 # files in 'static' folder automatically served
 @app.route('/', methods=['GET'])
 def index():
-	article_list = get_all_articles()
 	# 2 most recent articles go in big cards at top of home page
-	articles_big_card = article_list[:2]
 	# the 15 articles after that (5 rows of 3 articles) go in small cards on home page
+	article_list = get_articles(limit=17)
+	articles_big_card = article_list[:2]
 	# articles_small_card is a list of lists, where each inner element is a row of Article objects to be displayed
-	articles_small_card = [article_list[i:i + 3] for i in range(2, min(17, len(article_list)), 3)]
+	articles_small_card = [article_list[i:i + 3] for i in range(2, len(article_list), 3)]
 	return render_template('index.html', title='Home', articles_big_card=articles_big_card,
-	                       articles_small_card=articles_small_card, url_to_tag_dict=load_tags(),
-	                       current_user=current_user)
+	                       articles_small_card=articles_small_card, current_user=current_user)
 
 
-@app.route('/articles/<article_id>.html', methods=['GET'])
-def articles(article_id: str):
-	# load article and redirect to edit page if it does not exist
-	article = load_article(article_id)
-	if article is None:
-		if current_user.is_authenticated and is_valid_article_id(article_id):
-			return redirect(url_for('edit', article_id=article_id))
-		abort(404)
+@app.route('/articles/<article_id:article_id>.html', methods=['GET'])
+def articles(article_id: int):
+	article = db.get_or_404(Article, article_id)
 	return render_template('article.html', title=article.title, article=article, current_user=current_user)
 
 
@@ -331,18 +254,14 @@ def articles(article_id: str):
 # includes continents (north america, south america, asia, etc.) and topics (international relations, wildlife, etc.)
 @app.route('/tags/<requested_tag>', methods=['GET'])
 def tags(requested_tag: str):
-	# get requested tag as formatted string
-	# for example 'North America' rather than 'north_america'
-	url_to_tag_dict = load_tags()
-	if requested_tag not in url_to_tag_dict:
+	tag = db.session.scalar(select(Tag).where(Tag.slug == requested_tag))
+	if tag is None:
 		print('error: tag not found')
 		return redirect('/')
-	formatted_tag = url_to_tag_dict[requested_tag]
 
-	# get_all_articles is already sorted so that the most recent articles are towards front of list
-	tagged_article_list = [art for art in get_all_articles() if requested_tag in art.tags]
+	tagged_article_list = get_articles(tag=tag)
 	tagged_articles = [tagged_article_list[i:i + 3] for i in range(0, len(tagged_article_list), 3)]
-	return render_template('tag.html', title=formatted_tag, tagged_articles=tagged_articles,
+	return render_template('tag.html', title=tag.name, tagged_articles=tagged_articles,
 	                       current_user=current_user)
 
 
@@ -352,52 +271,46 @@ def edit_tags():
 		abort(403)
 	form = TagEditForm()
 	if form.validate_on_submit():
-		# edit tag list
-		url_to_tag_dict = load_tags()
 		tag_name = form.new_tag.data.strip()
 		# only keep characters that are safe in a URL, for example 'War & Peace' becomes 'war_peace'
-		url_name = re.sub(r'[^a-z0-9]+', '_', tag_name.lower()).strip('_')
-		if not url_name:
+		slug = re.sub(r'[^a-z0-9]+', '_', tag_name.lower()).strip('_')
+		if not slug:
 			flash('Tag names must contain at least one letter or number.', 'danger')
-		elif url_name in url_to_tag_dict:
-			flash('That tag already exists, please pick a different one.', 'danger')
 		else:
-			url_to_tag_dict[url_name] = tag_name
-			with open('app_files/tags.json', 'w') as f:
-				f.write(json.dumps(url_to_tag_dict, indent=4))
-			return redirect(url_for('dashboard'))
+			db.session.add(Tag(slug=slug, name=tag_name))
+			try:
+				db.session.commit()
+				return redirect(url_for('dashboard'))
+			except IntegrityError:
+				db.session.rollback()
+				flash('That tag already exists, please pick a different one.', 'danger')
 	# serve form page
 	return render_template('edit_tags.html', form=form, current_user=current_user)
 
 
 @app.route('/directory/', methods=['GET'])
 def directory():
-	article_list = get_all_articles()
-	return render_template('directory.html', article_list=article_list, current_user=current_user)
+	return render_template('directory.html', article_list=get_articles(), current_user=current_user)
 
 
-@app.route('/edit/<article_id>.html', methods=['GET', 'POST'])
+@app.route('/edit/<article_id:article_id>.html', methods=['GET', 'POST'])
 @app.route('/edit/', methods=['GET', 'POST'])
-def edit(article_id: str = None):
+def edit(article_id: int = None):
 	if not current_user.is_authenticated:
 		abort(403)
-	if article_id is None:
-		# called /edit/ (new article)
-		article_id = str(randint(0, 2 ** 31))
-	elif not is_valid_article_id(article_id):
-		abort(404)
-
 	# None if this is a new article
-	old_article = load_article(article_id)
+	article = None if article_id is None else db.get_or_404(Article, article_id)
+
 	# populate form with the existing article (submitted values take priority over the existing ones)
-	form = ArticleForm(obj=old_article)
-	if old_article is not None and not form.is_submitted():
-		form.article_tags.data = old_article.tags
+	form = ArticleForm(obj=article)
+	if article is not None and not form.is_submitted():
+		form.author.data = article.author.name
+		form.article_tags.data = [tag.slug for tag in article.tags]
 
 	# these need to be set before the form is validated
 	image_allowed = FileAllowed(ALLOWED_IMAGE_EXTENSIONS,
 	                            'Please upload one of these file types: ' + ', '.join(ALLOWED_IMAGE_EXTENSIONS))
-	if old_article is None:
+	if article is None:
 		form.cover_image.validators = [FileRequired('Please upload a cover image.'), image_allowed]
 	else:
 		# keep the current image if a new one isn't uploaded
@@ -414,45 +327,43 @@ def edit(article_id: str = None):
 			is_valid = False
 
 	if is_valid:
-		now = str(int(time.time()))
-		# only update creation date if we are creating a new article
-		# if editing an existing article keep date the same
-		creation_date_epoch = now if old_article is None else old_article.creation_date_epoch
+		author = get_or_make_author(form.author.data)
+		selected_tags = list(db.session.scalars(select(Tag).where(Tag.slug.in_(form.article_tags.data))))
+		if article is None:
+			# get the id before saving the article, since the name of the cover image contains it
+			new_id = db.session.scalar(select(func.nextval(literal_column("'articles_id_seq'"))))
+			article = Article(id=new_id, cover_image_path=f'/static/article_img/{new_id}.jpg')
+			db.session.add(article)
 
-		# handle cover image
+		article.title = form.title.data.strip()
+		article.author = author
+		article.body = form.body.data
+		article.citation = form.citation.data
+		article.cover_image_alt_text = form.cover_image_alt_text.data
+		article.cover_image_source = form.cover_image_source.data
+		article.tags = selected_tags
+		article.updated_at = datetime.now(timezone.utc)
 		if new_image is not None:
-			# this is a new article or we are editing the image in an existing article
-			cover_image_path = f'static/article_img/{article_id}.jpg'
-			with open(cover_image_path, 'wb') as f:
+			article.cover_image_path = f'/static/article_img/{article.id}.jpg'
+			# make sure the database accepts the article before replacing the image
+			db.session.flush()
+			with open(article.cover_image_path.lstrip('/'), 'wb') as f:
 				f.write(new_image)
-			cover_image_name = '/' + cover_image_path
-		else:
-			# this is an existing article and the image is not being edited
-			# keep cover_image_name the same
-			cover_image_name = old_article.cover_image_name
-
-		article = Article(title=form.title.data, author=form.author.data, article_id=article_id,
-		                  creation_date_epoch=creation_date_epoch, edit_date_epoch=now, tags=form.article_tags.data,
-		                  cover_image_name=cover_image_name, cover_image_alt_text=form.cover_image_alt_text.data,
-		                  cover_image_source=form.cover_image_source.data, citation=form.citation.data,
-		                  body=form.body.data)
-		save_article(article)
-		return redirect(url_for('articles', article_id=article.article_id))
-	return render_template('edit.html', form=form, article=old_article, article_id=article_id,
-	                       current_user=current_user)
+		db.session.commit()
+		return redirect(url_for('articles', article_id=article.id))
+	return render_template('edit.html', form=form, article=article, current_user=current_user)
 
 
 @app.route('/login/', methods=['GET', 'POST'])
 def login():
 	form = LoginForm()
 	if form.validate_on_submit():
-		username = form.username.data
 		password = form.password.data
 		remember_me = form.remember_me.data
 
 		# user is None if the account doesn't exist
-		user = load_user(username)
-		if user is None or not bcrypt.checkpw(password.encode('utf-8'), user.hashed_password.encode('utf-8')):
+		user = db.session.scalar(select(User).where(func.lower(User.username) == func.lower(form.username.data)))
+		if user is None or not bcrypt.checkpw(password.encode('utf-8'), user.password_hash.encode('utf-8')):
 			flash('Invalid username or password.', 'danger')
 		else:
 			login_user(user, remember=remember_me)
@@ -468,35 +379,32 @@ def logout():
 
 @app.route('/new_user/<new_user_otp>', methods=['GET', 'POST'])
 def new_user(new_user_otp):
-	if new_user_otp not in load_otp_list():
+	unused_code = (SignupCode.code_hash == hash_signup_code(new_user_otp), SignupCode.used_at.is_(None))
+	if db.session.scalar(select(SignupCode).where(*unused_code)) is None:
 		abort(403)
 
 	form = NewUserForm()
 	if form.validate_on_submit():
-		email = form.email.data
-		name = form.name.data
-		username = form.username.data
-		password = form.password.data
-
-		if os.path.isfile(f'users/{username}.txt'):
-			# user tried to create username that already exists
-			flash('That username already exists, please pick a different one.', 'danger')
-			form.username.data = ''
+		user = User(username=form.username.data, name=form.name.data.strip(), email=form.email.data.strip(),
+		            password_hash=hash_password(form.password.data))
+		db.session.add(user)
+		try:
+			db.session.flush()
+		except IntegrityError:
+			db.session.rollback()
+			flash('An account with that username or email address already exists.', 'danger')
 		else:
-			user_filename = f'users/{username}.txt'
-			hashed_password = hash_password(password)
-			with open(user_filename, 'w') as f:
-				f.write(username + '\n' + hashed_password + '\n' + name + '\n' + email)
+			# checks again that the code is unused, in case it was just used in another tab
+			claimed = db.session.execute(
+				update(SignupCode).where(*unused_code).values(used_at=func.now(), used_by_id=user.id)
+			)
+			if claimed.rowcount != 1:
+				db.session.rollback()
+				abort(403)
+			db.session.commit()
 
 			# automatically log in user after they create an account
-			user = load_user(username)
 			login_user(user)
-
-			# the passcode can't be used again
-			remaining_otps = [otp for otp in load_otp_list() if otp != new_user_otp]
-			with open('new_user_otp_list.txt', 'w') as f:
-				f.write(''.join(otp + '\n' for otp in remaining_otps))
-
 			return redirect(url_for('dashboard'))
 	return render_template('new_user.html', form=form, otp=new_user_otp, current_user=current_user)
 
@@ -505,7 +413,7 @@ def new_user(new_user_otp):
 def dashboard():
 	if not current_user.is_authenticated:
 		abort(403)
-	return render_template('dashboard.html', article_list=get_all_articles(), current_user=current_user)
+	return render_template('dashboard.html', article_list=get_articles(), current_user=current_user)
 
 
 @app.route('/about_us/', methods=['GET'])
@@ -521,15 +429,11 @@ def robots():
 @app.route('/sitemap.xml', methods=['GET'])
 def sitemap():
 	sitemap_urls = []
-	all_articles = get_all_articles()
-
-	for art in all_articles:
+	for art in get_articles():
 		# for example https://globalreview.web.illinois.edu/articles/123.html
-		art_loc = url_for('articles', article_id=art.article_id, _external=True)
-		# edit_date_epoch is 0 for articles that have not been edited since edit dates started being saved
-		last_mod_epoch = max(int(art.creation_date_epoch), int(art.edit_date_epoch))
+		art_loc = url_for('articles', article_id=art.id, _external=True)
 		# formatted as YYYY-MM-DD, for example 2024-12-31
-		art_last_mod = time.strftime('%Y-%m-%d', time.localtime(last_mod_epoch))
+		art_last_mod = art.updated_at.astimezone(SITE_TIME_ZONE).strftime('%Y-%m-%d')
 		obj = SitemapURL(loc=art_loc, lastmod=art_last_mod)
 		sitemap_urls.append(obj)
 

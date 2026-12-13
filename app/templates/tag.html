@@ -6,15 +6,15 @@
     {% for article_row in tagged_articles %}
         <div class="card-small-row">
         {% for article in article_row %}
-            <a href="/articles/{{ article.article_id }}.html">
+            <a href="/articles/{{ article.id }}.html">
                 <div class="card-small">
                     <div class="card-small-image-wrapper">
-                        <img src="{{ article.cover_image_name }}" alt="{{ article.cover_image_alt_text }}">
+                        <img src="{{ article.cover_image_path }}" alt="{{ article.cover_image_alt_text }}">
                     </div>
                     <div class="card-small-text-wrapper">
                         <h2 class="font-size-card-small-title">{{ article.title }}</h2>
                         <h3 class="card-small-subtitle font-size-card-small-subtitle">
-                            By {{ article.author }}
+                            By {{ article.author.name }}
                             <br>
                             {{ get_article_creation_date_str(article) }}
                         </h3>

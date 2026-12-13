@@ -6,10 +6,10 @@
         {% for article in articles_big_card %}
             <div class="card-big">
                 <div class="card-big-text-wrapper">
-                    <a href="/articles/{{ article.article_id }}.html">
+                    <a href="/articles/{{ article.id }}.html">
                         <h2 class="font-size-card-big-title">{{ article.title }}</h2>
                         <h3 class="card-big-subtitle font-size-card-big-subtitle">
-                            By {{ article.author }}
+                            By {{ article.author.name }}
                             <br>
                             {{ get_article_creation_date_str(article) }}
                         </h3>
@@ -17,16 +17,14 @@
                     {% if article.tags %}
                         <div class="card-tags-wrapper">
                             {% for t in article.tags %}
-                                {% if t in url_to_tag_dict %}
-                                    <a class="card-tag" href="/tags/{{ t }}">{{ url_to_tag_dict[t] }}</a>
-                                {% endif %}
+                                <a class="card-tag" href="/tags/{{ t.slug }}">{{ t.name }}</a>
                             {% endfor %}
                         </div>
                     {% endif %}
                 </div>
                 <div class="card-big-image-wrapper">
-                    <a href="/articles/{{ article.article_id }}.html">
-                        <img src="{{ article.cover_image_name }}" alt="{{ article.cover_image_alt_text }}">
+                    <a href="/articles/{{ article.id }}.html">
+                        <img src="{{ article.cover_image_path }}" alt="{{ article.cover_image_alt_text }}">
                     </a>
                 </div>
             </div>
@@ -39,15 +37,15 @@
                 {% for article in article_row %}
                     <div class="card-small">
                         <div class="card-small-image-wrapper">
-                            <a href="/articles/{{ article.article_id }}.html">
-                                <img src="{{ article.cover_image_name }}" alt="{{ article.cover_image_alt_text }}">
+                            <a href="/articles/{{ article.id }}.html">
+                                <img src="{{ article.cover_image_path }}" alt="{{ article.cover_image_alt_text }}">
                             </a>
                         </div>
-                        <a href="/articles/{{ article.article_id }}.html">
+                        <a href="/articles/{{ article.id }}.html">
                             <div class="card-small-text-wrapper">
                                 <h2 class="font-size-card-small-title">{{ article.title }}</h2>
                                 <h3 class="card-small-subtitle font-size-card-small-subtitle">
-                                    By {{ article.author }}
+                                    By {{ article.author.name }}
                                     <br>
                                     {{ get_article_creation_date_str(article) }}
                                 </h3>
@@ -56,9 +54,7 @@
                         {% if article.tags %}
                             <div class="card-tags-wrapper">
                                 {% for t in article.tags %}
-                                    {% if t in url_to_tag_dict %}
-                                            <a class="card-tag" href="/tags/{{ t }}">{{ url_to_tag_dict[t] }}</a>
-                                    {% endif %}
+                                    <a class="card-tag" href="/tags/{{ t.slug }}">{{ t.name }}</a>
                                 {% endfor %}
                             </div>
                         {% endif %}
